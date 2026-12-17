@@ -8,7 +8,7 @@ Package manager for Tcl, in a single script (`tclp`). See `README.md` for the fe
 
 ## Development
 
-- Run `tclsh tests/all.tcl` before each commit. One file: `tclsh tests/all.tcl -file make.test`
+- Run `make test` before each commit. One file: `make test TESTS=make.test`
 - The code must work with Tcl 8.6 and 9.0. CI runs both
 - Every fix or feature needs a test. Tests must not use the network or write outside of the temporary folder: use the `repo`, `project`, `tclp` and `tclp_pkg` procs of `tests/helper.tcl`
 - Update `README.md` when a command or an option of `tclp.yaml` changes

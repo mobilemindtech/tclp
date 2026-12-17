@@ -45,4 +45,14 @@ test forever {restarts when a file changes, even if the app has exited} -body {
   llength [read_file $::root/starts]
 } -result 2
 
+test makefile {install and uninstall of tclp itself} -body {
+  set make [list make -C [file dirname $::tclp_script] DESTDIR=$::root/stage BINDIR=/bin]
+  set res [run_cmd [list {*}$make install]]
+  lappend res [run_cmd [list $::root/stage/bin/tclp version]]
+  set version $::output
+  lappend res [run_cmd [list make -s -C [file dirname $::tclp_script] version]] \
+    [expr {$version eq [lindex [split $::output \n] 0]}] \
+    [run_cmd [list {*}$make uninstall]] [file exists $::root/stage/bin/tclp]
+} -result {0 0 0 1 0 0}
+
 finish

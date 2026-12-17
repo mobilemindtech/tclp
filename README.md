@@ -44,6 +44,14 @@ sha256sum -c tclp.sha256
 sudo install -m 755 tclp /usr/bin/tclp
 ```
 
+Or, from a clone of the repository:
+
+```bash
+make check-deps
+sudo make install                      # /usr/bin/tclp
+sudo make install PREFIX=/usr/local    # /usr/local/bin/tclp
+```
+
 To change the version later:
 
 ```bash
@@ -478,8 +486,9 @@ exit [string is true -strict [runAllTests]]
 ## Developing tclp
 
 ```bash
-tclsh tests/all.tcl
-tclsh tests/all.tcl -file make.test
+make test
+make test TESTS=make.test
+make test TCLSH=tclsh8.6
 ```
 
 The tests use local git repositories in a temporary folder, with no network access. They run on GitHub Actions with Tcl 8.6 and 9.0, for each push to `master` and pull request.

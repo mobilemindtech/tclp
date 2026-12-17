@@ -35,4 +35,4 @@ jobs:
         run: echo 'puts [info patchlevel]; exit [expr {[info tclversion] ne "${{ matrix.tcl }}"}]' | tclsh
 
       - name: Run tests
-        run: tclsh tests/all.tcl
+        run: make test
