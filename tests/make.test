@@ -1,0 +1,112 @@
+source [file join [file dirname [info script]] helper.tcl]
+
+# PREFIX is a folder of the test, to detect writes outside of DESTDIR
+set outside $::root/outside
+
+proc makefile {name destdir} {
+  string map [list %NAME% $name %DIR% "$destdir$::outside/$name"] \
+{all:
+	echo "package provide %NAME% 1.0" > lib.tcl
+
+install: all
+	mkdir -p %DIR%
+	cp pkgIndex.tcl lib.tcl %DIR%
+}
+}
+
+proc index {name} { lindex [pkg_files $name] 1 }
+
+repo tcl-mk [list pkgIndex.tcl.in [index mk] Makefile \
+  [string map {"cp pkgIndex.tcl" "cp pkgIndex.tcl.in $(DESTDIR)/x; cp pkgIndex.tcl"} \
+    [makefile mk {$(DESTDIR)}]] pkgIndex.tcl [index mk]]
+repo nodestdir [list pkgIndex.tcl [index nodestdir] Makefile [makefile nodestdir {}]]
+repo noinstall [list pkgIndex.tcl [index noinstall] Makefile \
+  "all:\n\techo 'package provide noinstall 1.0' > lib.tcl"]
+repo useless [list Makefile "all:\n\ttrue"]
+repo mkfail [list Makefile "all:\n\tfalse" pkgIndex.tcl "#"]
+repo yaml-wins [list {*}[pkg_files yaml-wins] Makefile "all:\n\tfalse" \
+  tclp.yaml "app:\n  name: yaml-wins"]
+repo uses-mk [list {*}[pkg_files uses-mk] tclp.yaml \
+  "app:\n  name: uses-mk\ndependencies:\n  - https://fake.test/tcl-mk.git"]
+repo rule [list {*}[pkg_files rule] Makefile "all:\n\tfalse"]
+
+test make-install {make && make install into .tcl} -body {
+  project [deps tcl-mk]
+  list [tclp install] [require mk] [file exists $outside] \
+    [lsort [glob -tails -directory .tcl *]] [glob -nocomplain -directory .tcl .stage*]
+} -result {0 1.0 0 {mk pkgs} {}}
+
+test make-twice {second install does not build again} -body {
+  project [deps tcl-mk]
+  list [tclp install] [tclp install] [string match "*already downloaded*" $::output] [require mk]
+} -result {0 0 1 1.0}
+
+test make-no-destdir {make install is not executed if it ignores DESTDIR} -body {
+  project [deps nodestdir]
+  list [tclp install] [require nodestdir] [file exists $outside]
+} -result {0 1.0 0}
+
+test make-no-install {without install target uses the repository} -body {
+  project [deps noinstall]
+  list [tclp install] [require noinstall]
+} -result {0 1.0}
+
+test make-useless {no install target and no pkgIndex.tcl} -body {
+  project [deps useless]
+  list [tclp install] [string match "*should have an install target*" $::output]
+} -result {1 1}
+
+test make-fail {a failed build is not considered installed} -body {
+  project [deps mkfail]
+  list [tclp install] [tclp install] [glob -tails -directory .tcl *]
+} -result {1 1 pkgs}
+
+test make-yaml-wins {tclp.yaml has priority over Makefile} -body {
+  project [deps yaml-wins]
+  list [tclp install] [require yaml-wins]
+} -result {0 1.0}
+
+test make-rule-cmds {build cmds of the project have priority over Makefile} -body {
+  project "app:\n  name: project
+dependencies:
+  - rule-dep
+rule-dep:
+  name: rule
+  url: https://fake.test/rule.git
+  build:
+    libdir: out
+    cmds:
+      - mkdir out && cp pkgIndex.tcl lib.tcl out"
+  list [tclp install] [require rule]
+} -result {0 1.0}
+
+test make-global {global installation runs make install in the system} -body {
+  list [tclp_global https://fake.test/tcl-mk.git] [file exists $outside/mk/lib.tcl] \
+    [glob -tails -directory $::root/sys/lib *]
+} -cleanup {
+  file delete -force $outside
+} -result {0 1 other}
+
+test make-global-no-destdir {DESTDIR is not needed in a global installation} -body {
+  list [tclp_global https://fake.test/nodestdir.git] [file exists $outside/nodestdir/lib.tcl]
+} -cleanup {
+  file delete -force $outside
+} -result {0 1}
+
+test make-global-dependency {} -body {
+  list [tclp_global https://fake.test/uses-mk.git] [file exists $outside/mk/lib.tcl] \
+    [lsort [glob -tails -directory $::root/sys/lib *]]
+} -cleanup {
+  file delete -force $outside
+} -result {0 1 {other uses-mk}}
+
+test make-global-no-install {} -body {
+  list [tclp_global https://fake.test/noinstall.git] \
+    [file exists $::root/sys/lib/noinstall/lib.tcl]
+} -result {0 1}
+
+test make-global-fail {} -body {
+  tclp_global https://fake.test/mkfail.git
+} -result 1
+
+finish

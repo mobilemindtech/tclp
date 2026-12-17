@@ -1,0 +1,38 @@
+# Publishes the version defined in the tclp script. The tag is created only
+# after the tests pass, and "tclp upgrade" looks for these tags.
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: release
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: test
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -nE 's/^ *variable version ([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' tclp)
+          test -n "$version" || { echo "::error::version not found in tclp"; exit 1; }
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null; then
+            echo "::error::v$version is already published, change the version in tclp"
+            exit 1
+          fi
+          sha256sum tclp > tclp.sha256
+          gh release create "v$version" tclp tclp.sha256 \
+            --target "$GITHUB_SHA" --title "v$version" --generate-notes

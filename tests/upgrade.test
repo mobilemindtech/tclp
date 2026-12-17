@@ -1,0 +1,62 @@
+source [file join [file dirname [info script]] helper.tcl]
+
+proc script {version} {
+  regsub -line {^  variable version .*$} [read_file $::tclp_script] "  variable version $version"
+}
+
+# install tclp $version in the temporary folder and run it
+proc tclp_at {version args} {
+  file delete -force $::root/bin
+  write_file $::root/bin/tclp [script $version]
+  file attributes $::root/bin/tclp -permissions 0755
+  cd $::root/bin
+  run_cmd [list $::root/bin/tclp {*}$args]
+}
+
+proc current {} {
+  run_cmd [list $::root/bin/tclp version]
+  return $::output
+}
+
+test upgrade-unpublished {} -setup { repo tclp {README.md x} } -body {
+  list [tclp_at 0.1.0 upgrade] [string match "*no published version*" $::output] [current]
+} -result {1 1 0.1.0}
+
+# v0.10.0 is newer than v0.9.0, the rest is not a published version
+foreach v {0.9.0 0.10.0} { repo tclp [list tclp [script $v]] v$v }
+repo tclp [list tclp [script 0.11.0]] v0.11.0-beta
+repo tclp [list tclp [script 0.99.0]]
+
+test upgrade-last {last published version, not the default branch} -body {
+  list [tclp_at 0.1.0 upgrade] [current] [file executable $::root/bin/tclp] \
+    [glob -tails -directory $::root/bin *]
+} -result {0 0.10.0 1 tclp}
+
+test upgrade-current {} -body {
+  list [tclp_at 0.10.0 upgrade] [string match "*up to date*" $::output] \
+    [tclp_at 0.12.0 upgrade] [current]
+} -result {0 1 0 0.12.0}
+
+test upgrade-version {a specific version} -body {
+  list [tclp_at 0.10.0 upgrade v0.9.0] [current] [tclp_at 0.10.0 upgrade 5.0.0] [current]
+} -result {0 0.9.0 1 0.10.0}
+
+test upgrade-link {the link is preserved} -body {
+  tclp_at 0.1.0 version
+  file link -symbolic $::root/bin/link $::root/bin/tclp
+  list [run_cmd [list $::root/bin/link upgrade]] [current] [file type $::root/bin/link]
+} -result {0 0.10.0 link}
+
+test upgrade-invalid {the script is kept if the published file is wrong} -setup {
+  repo tclp [list tclp "404: Not Found"] v1.0.0
+} -body {
+  list [tclp_at 0.1.0 upgrade] [string match "*nothing was changed*" $::output] [current]
+} -result {1 1 0.1.0}
+
+test upgrade-wrong-version {the tag does not match the version of the script} -setup {
+  repo tclp [list tclp [script 0.1.0]] v1.1.0
+} -body {
+  list [tclp_at 0.1.0 upgrade] [current]
+} -result {1 0.1.0}
+
+finish

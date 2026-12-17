@@ -1,30 +1,77 @@
 #!/usr/bin/env tclsh
 
 package require yaml
-package require http
-package require tls
 #package require Tclx
 
 #set cntrlc_flag 1
 
-http::register https 443 [list ::tls::socket -autoservername true]
-
 namespace eval tclp {
+  # the release workflow publishes this version
+  variable version 0.1.0
   variable configs
   variable config_file_name
   variable local_pgks_path
   set local_pgks_path ./.tcl
   set config_file_name tclp.yaml
+  variable lock_file_name tclp.lock
+  variable upgrade_url https://github.com/mobilemindtech/tclp.git
+
+  # pkg install: Makefiles install directly in the system
+  variable system_install 0
+  # packages installed in .tcl: repository id -> {ref commit paths}
+  variable installed {}
+  # commits downloaded by this execution: repository id -> {ref commit}
+  variable resolved {}
+  # versions defined by the project: repository id -> ref
+  variable pins {}
+  # content of tclp.lock: repository id#ref -> commit
+  variable lock {}
     #signal trap SIGINT tclp::trap_ctrl_c
 }
 
 proc tclp::git {args} {
   debug "exec git $args"
-  catch {eval exec git $args} result options
-  if {[dict get $options -errorcode] ne "NONE"} {
+  # git reports progress on stderr, so only the exit status tells if it failed
+  if {[catch {exec git {*}$args 2>@1} result]} {
     return -code error $result
-       #[dict get $options -errorinfo]
   }
+}
+
+#
+# run a shell command inside dir, showing its output. Fails only when the exit
+# status is not zero: writing to stderr is not an error
+#
+proc tclp::run_sh {dir cmd} {
+  debug "run $cmd"
+  if {[catch {exec sh -c {cd "$1" && eval "$2"} sh $dir $cmd >@stdout 2>@stderr} err]} {
+    return -code error "can't run cmd '$cmd' in $dir: $err"
+  }
+}
+
+#
+# evaluate script and delete dir if it fails. Otherwise, the next install would
+# find the folder of a broken build and consider it as installed
+#
+proc tclp::discard_on_error {dir script} {
+  if {[catch {uplevel 1 $script} err]} {
+    file delete -force $dir
+    return -code error $err
+  }
+}
+
+#
+# run a command attached to the terminal and return its exit status
+#
+proc tclp::exec_fg {cmd} {
+  if {[catch {exec {*}$cmd <@stdin >@stdout 2>@stderr} err options]} {
+    set code [dict get $options -errorcode]
+    if {[lindex $code 0] eq "CHILDSTATUS"} {
+      return [lindex $code 2]
+    }
+    debug $err
+    return 1
+  }
+  return 0
 }
 
 proc tclp::get {d args} {
@@ -96,38 +143,99 @@ proc tclp::run {cmd} {
     set chsum2 [get_checksum]
     if {$chsum1 ne $chsum2} {
       clear_term
-      debug "file changeg, restarting app.."
+      debug "file changed, restarting app.."
       set chsum1 $chsum2
 
       kill $pid
 
       set pid [exec {*}$cmd &]
       debug "app started!"
-      sleep 1000
     }
+    sleep 1000
   }
 }
 
-proc tclp::upgrade {} {
+#
+# versions published in the repository (tags vX.Y.Z), from oldest to newest
+#
+proc tclp::published_versions {url} {
+  if {[catch {exec git ls-remote --tags $url 2>@1} refs]} {
+    return -code error "can't read published versions: $refs"
+  }
+  set versions {}
+  foreach line [split $refs \n] {
+    if {[regexp {\srefs/tags/v(\d+\.\d+\.\d+)$} $line -> v]} {
+      lappend versions $v
+    }
+  }
+  lsort -command {package vcompare} $versions
+}
 
-  if {![file writable $::argv0]} {
-    debug "insufficient permission to write to $::argv0"
-    exit -1
+#
+# replace this script by a published version
+# @param wanted version to install, the last one if empty
+#
+proc tclp::upgrade {{wanted ""}} {
+  variable upgrade_url
+  variable version
+
+  set versions [published_versions $upgrade_url]
+  if {[llength $versions] == 0} {
+    return -code error "there is no published version in $upgrade_url"
   }
 
-  set url https://raw.githubusercontent.com/mobilemindtech/tclp/master/tclp
-  set data [file_download $url]
+  if {$wanted eq ""} {
+    set wanted [lindex $versions end]
+    if {[package vcompare $wanted $version] <= 0} {
+      debug "tclp $version is up to date, last published version is $wanted"
+      return
+    }
+  } else {
+    set wanted [string trimleft $wanted v]
+    if {$wanted ni $versions} {
+      return -code error "version $wanted not found. Published versions: [join $versions {, }]"
+    }
+  }
+
+  set target [file normalize $::argv0]
+  if {[file type $target] eq "link"} {
+    set target [exec readlink -f $target]
+  }
+
+  # the new file is created beside the current one and then renamed, so an
+  # interrupted upgrade does not break the installation
+  if {![file writable $target] || ![file writable [file dirname $target]]} {
+    return -code error "insufficient permission to write to $target"
+  }
+
+  set tmp [exec mktemp -d]
+  set new_file $target.upgrade-[pid]
+
   try {
-    set fd [open $::argv0 w+]
-    puts $fd $data
+    git clone -q --depth 1 --branch v$wanted $upgrade_url $tmp/tclp
+
+    set fd [open $tmp/tclp/tclp]
+    set data [read $fd]
     close $fd
-    debug "tclp upgraded to last version!"
-  } on error err {
-    debug "upgrade failed: $err"
+
+    if {![string match "#!*tclsh*" $data]
+        || ![info complete $data]
+        || ![regexp -line {^\s*variable version (\S+)$} $data -> found]
+        || $found ne $wanted} {
+      return -code error "the downloaded file is not tclp $wanted, nothing was changed"
+    }
+
+    file copy -force $tmp/tclp/tclp $new_file
+    file attributes $new_file -permissions [file attributes $target -permissions]
+    file rename -force $new_file $target
+    debug "tclp changed from $version to $wanted"
+  } finally {
+    file delete -force $tmp $new_file
   }
 }
 
 proc tclp::package_install {pkg_url pkg_name} {
+  variable system_install
     # get install path from $::auto_path
   set lib_path [info library]
   set tm_path ""
@@ -145,6 +253,7 @@ proc tclp::package_install {pkg_url pkg_name} {
   }
 
   debug "The lib will be installed in $lib_path and tm files in $tm_path"
+  debug "Packages with a Makefile are installed by make install, in the folder that it defines"
   read_line "Can you confirm? (y/n): "
 
   if {[gets stdin] != "y"} {
@@ -152,29 +261,39 @@ proc tclp::package_install {pkg_url pkg_name} {
     exit -1
   }
 
-  if {$pkg_name == ""} {
-    set pkg_name [lindex [split $pkg_url /] end]
-    set pkg_name [lindex [split $pkg_name .] 0]
-  }
-
-  if {$pkg_name == ""} {
+  if {[get_url_pkg_name $pkg_url] == ""} {
     debug "unable to determine package name"
     exit -1
   }
 
-  debug "install pgk $pkg_name"
+  debug "install pkg $pkg_url"
 
-  set tmp /tmp/.tclp
+  set tmp [exec mktemp -d]
+  set system_install 1
 
-  if {[file exists $tmp] } {
+  try {
+    package_install_from $tmp $pkg_url $pkg_name $lib_path $tm_path
+  } finally {
     file delete -force $tmp
   }
+}
+
+#
+# build pkg_url inside tmp and move the results to the global folders
+#
+proc tclp::package_install_from {tmp pkg_url user_pkg_name lib_path tm_path} {
 
   file mkdir $tmp/pkgs
 
   set result [download_pkg_from_git $pkg_url $tmp]
   set deps [dict get $result deps]
   set pkg [dict get $result pkg]
+
+  # name given by the user
+  if {$pkg != "" && $user_pkg_name != ""} {
+    dict set pkg pkg_name $user_pkg_name
+  }
+
   set deps [list $pkg {*}$deps]
   foreach pkg $deps {
 
@@ -194,16 +313,9 @@ proc tclp::package_install {pkg_url pkg_name} {
         return -code error "tm path not found"
       }
 
-      set pkg_tm_dest $tm_path/$pkg_tm_dir
+      set pkg_tm_dest [place_tm $pkg_tm_file_path $tm_path $pkg_tm_dir]
 
-      if {[file exists $pkg_tm_dest]} {
-        file delete -force $pkg_tm_dest
-      }
-
-      file mkdir $pkg_tm_dest
-      file rename $pkg_tm_file_path  $pkg_tm_dest/$pkg_tm_file_name
-
-      debug "\[ok\] pkg $pkg_tm_file_name installed successfully in $pkg_tm_dest/$pkg_tm_file_name"
+      debug "\[ok\] pkg $pkg_tm_file_name installed successfully in $pkg_tm_dest"
 
     } else {
 
@@ -229,7 +341,8 @@ proc tclp::package_list {} {
 proc tclp::kill {pid} {
   if {$pid != ""} {
     puts "kill $pid"
-    exec {*}[list kill $pid]
+    # the app may have already exited
+    catch {exec kill $pid}
     debug "app stoped!"
     sleep 300
   }
@@ -259,12 +372,14 @@ proc tclp::test {argc argv} {
     }
 
     set params [lrange $argv 1 end]
+    if {[lindex $params 0] eq "--"} {
+      set params [lrange $params 1 end]
+    }
   }
 
   set testdir [getdef $configs app testdir tests]
 
-  set cmd [list sh -c "tclsh $testdir/all.tcl -testdir $testdir $params | tee /dev/tty"]
-  exec {*}$cmd
+  exit [exec_fg [list tclsh $testdir/all.tcl -testdir $testdir {*}$params]]
 }
 
 #
@@ -348,11 +463,66 @@ proc tclp::has_configs {} {
 }
 
 # run on install cmd option
-proc tclp::build {} {
+proc tclp::build {{update false} {update_name ""}} {
   variable local_pgks_path
+  variable config_file_name
   variable configs
+  variable installed
+  variable lock
+  variable pins
 
-  build_pkg $configs "" $local_pgks_path
+  if {![has_configs]} {
+    return -code error "$config_file_name not found, this is not a tclp project.\
+      To install a package globally use: tclp pkg install <url>"
+  }
+
+  set lock [read_lock]
+  set roots [root_refs $configs]
+  set pins [dict filter $roots script {id ref} {expr {$ref ne ""}}]
+  set reason [stale_reason $local_pgks_path $roots]
+
+  if {$update} {
+    set reason "update"
+    if {$update_name eq ""} {
+      set lock {}
+    } else {
+      set keys [lmap key [dict keys $lock] {
+        if {[get_url_pkg_name $key] ne $update_name} { continue }
+        set key
+      }]
+      if {[llength $keys] == 0} {
+        return -code error "$update_name not found in tclp.lock"
+      }
+      set lock [dict remove $lock {*}$keys]
+    }
+  }
+
+  # when something changed everything is installed again, because the
+  # dependencies of the packages may be different. The current packages are
+  # restored if it fails
+  set backup $local_pgks_path.old
+  file delete -force $backup
+
+  if {$reason ne ""} {
+    debug "reinstalling packages: $reason"
+    file rename $local_pgks_path $backup
+    file mkdir $local_pgks_path/pkgs
+  }
+
+  set installed [get [read_installed $local_pgks_path] packages]
+
+  if {[catch {build_pkg $configs "" $local_pgks_path} err]} {
+    if {$reason ne ""} {
+      file delete -force $local_pgks_path
+      file rename $backup $local_pgks_path
+      debug "previous packages restored"
+    }
+    return -code error $err
+  }
+
+  save_installed $local_pgks_path $roots
+  write_lock
+  file delete -force $backup
 
   debug "install done"
 }
@@ -363,18 +533,20 @@ proc tclp::build {} {
 proc tclp::build_pkg {pkg_configs pkg_dir dest} {
 
   variable local_pgks_path
-  set name [dict get $pkg_configs app name]
+  set name [getdef $pkg_configs app name [file tail $pkg_dir]]
   set dependencies [get $pkg_configs dependencies]
   set require_packages [get $pkg_configs requirements packages]
   set require_cmds [get $pkg_configs requirements cmds]
 
   debug "Install dependencies for $name"
 
+  set missing {}
+
   debug "check packages requirements for $name"
   foreach pack $require_packages {
     if {[catch {package require $pack} err]} {
       debug "\[x\] package $pack not found"
-      return
+      lappend missing "package $pack"
     } else {
       debug "\[ok\] package $pack found"
     }
@@ -382,12 +554,16 @@ proc tclp::build_pkg {pkg_configs pkg_dir dest} {
 
   debug "check cmds requirements for $name"
   foreach cmd $require_cmds {
-    if {[catch {exec {*}[list sh -c $cmd]} err]} {
+    if {[catch {exec -ignorestderr sh -c $cmd} err]} {
       debug "\[x\] command $cmd not found"
-      return
+      lappend missing "command $cmd"
     } else {
       debug "\[ok\] command $cmd found"
     }
+  }
+
+  if {[llength $missing] > 0} {
+    return -code error "requirements of $name not found: [join $missing {, }]"
   }
 
   set results {}
@@ -401,6 +577,7 @@ proc tclp::build_pkg {pkg_configs pkg_dir dest} {
 
       set deps [dict get $result deps]
       set pkg [dict get $result pkg]
+      register_pkg $dep $dest [list $pkg {*}$deps]
       set results [list {*}$results $pkg {*}$deps]
     } else {
             # here dependency config
@@ -432,65 +609,202 @@ proc tclp::run_pkg_cmds {pkg_name pkg_configs pkg_dir dest} {
   set tm_file [get $build_info tm file]
   set tm_dir [get $build_info tm dir]
   set url [get $build_info url]
-    #set pkg_name [get $build_info name]
 
   if {$url != ""} {
-        # build wrap here
-
-    set result [download_pkg_from_git $url $dest]
+    # proxy rule: the code to build lives in another repository
+    set result [download_pkg_from_git $url $dest [expr {[llength $cmds] == 0}]]
 
     if {$result == ""} {
       return ""
     }
 
     set pkg [dict get $result pkg]
-        #set pkg_deps [dict get $result deps]
-        #set pkg_name [dict get $pkg pkg_name]
+    set results [dict get $result deps]
+
+    # already built by its own rule or Makefile
+    if {$pkg == ""} {
+      register_pkg $url $dest $results
+      return $results
+    }
+
+    if {[llength $cmds] == 0} {
+      lappend results $pkg
+      register_pkg $url $dest $results
+      return $results
+    }
+
     set pkg_dir [dict get $pkg pkg_dir]
   }
 
   if {[llength $cmds] > 0} {
 
-    foreach cmd $cmds {
-      debug "run $cmd"
-      set cmd [list sh -c "cd $pkg_dir && $cmd"]
-      set execution [catch {exec {*}$cmd} result options]
-      if {[dict get $options -errorcode] ne "NONE"} {
-        puts $result
-        return -code error "can't run cmd $cmd"
-      }
+    if {$pkg_dir == ""} {
+      debug "build of $pkg_name skipped, it runs when $pkg_name is installed as a package"
+      return $results
+    }
+
+    if {$libdir == "" && $tm_file == ""} {
+      return -code error "build should be set libdir or tm.file"
+    }
+
+    discard_on_error $pkg_dir {
+      foreach cmd $cmds { run_sh $pkg_dir $cmd }
     }
 
     if {$libdir != ""} {
-      lappend results [dict create \
-                            pkg_dir $libdir \
-                            pkg_name $pkg_name]
-      set pkg_dest $dest/pkgs/$pkg_name
-      if {[file exists $pkg_dest]} {
-        file delete -force $pkg_dest
-      }
-
-      file rename $pkg_dir/$libdir $pkg_dest
-
-    } elseif {$tm_file != ""} {
-      set tm_name [lindex [split $tm_file /] end]
-      set tm_dest $dest/pkgs/$tm_dir
-      if {[file exists $tm_dest]} {
-        file delete -force $tm_dest
-      }
-      file mkdir $tm_dest
-      file rename $pkg_dir/$tm_file $tm_dest/$tm_name
-      file delete -force $pkg_dir
-      lappend results [dict create \
-                 pkg_name $pkg_name \
-                 tm_dir $tm_dir \
-                 tm_file_path $tm_dest/$tm_name \
-                 tm_file_name $tm_name]
+      lappend results [install_built_lib $pkg_dir $libdir $dest $pkg_name]
     } else {
-      return -code error "build should be set libdir or tm.file"
+      lappend results [install_built_tm $pkg_dir $tm_file $tm_dir $dest $pkg_name]
+    }
+
+    if {$url != ""} {
+      register_pkg $url $dest $results
     }
   }
 
+  return $results
+}
+
+#
+# move a .tm file to root/tm_dir. Other modules in the folder are preserved
+# @return the installed file path
+#
+proc tclp::place_tm {tm_file root tm_dir} {
+  set tm_dest [file join $root $tm_dir]
+  file mkdir $tm_dest
+  set tm_path [file join $tm_dest [file tail $tm_file]]
+  file rename -force $tm_file $tm_path
+  return $tm_path
+}
+
+#
+# install the .tm generated in pkg_dir and discard pkg_dir
+#
+proc tclp::install_built_tm {pkg_dir tm_file tm_dir dest pkg_name} {
+  set tm_path [place_tm $pkg_dir/$tm_file $dest/pkgs $tm_dir]
+  file delete -force $pkg_dir
+  dict create \
+    pkg_name $pkg_name \
+    tm_dir $tm_dir \
+    tm_file_path $tm_path \
+    tm_file_name [file tail $tm_path]
+}
+
+#
+# install the folder generated in pkg_dir and discard pkg_dir
+#
+proc tclp::install_built_lib {pkg_dir libdir dest pkg_name} {
+  set lib_dest $dest/$pkg_name
+  # pkg_dir and lib_dest can be the same folder
+  set tmp_dest $dest/.build-$pkg_name
+  file delete -force $tmp_dest
+  file rename $pkg_dir/$libdir $tmp_dest
+  file delete -force $pkg_dir $lib_dest
+  file rename $tmp_dest $lib_dest
+  dict create pkg_dir $lib_dest pkg_name $pkg_name
+}
+
+proc tclp::has_makefile {dir} {
+  foreach name {GNUmakefile makefile Makefile} {
+    if {[file isfile $dir/$name]} { return 1 }
+  }
+  return 0
+}
+
+#
+# find the folders with a pkgIndex.tcl, without looking inside of them
+#
+proc tclp::find_pkg_dirs {dir} {
+  if {[file exists $dir/pkgIndex.tcl]} {
+    return [list $dir]
+  }
+  set dirs {}
+  foreach it [lsort [glob -nocomplain -types d -directory $dir *]] {
+    lappend dirs {*}[find_pkg_dirs $it]
+  }
+  return $dirs
+}
+
+#
+# run make && make install for a repository without tclp.yaml.
+#
+# In a project, make install runs with DESTDIR pointing to a staging folder, so
+# nothing is written to the system. If the Makefile has no install target, or it
+# ignores DESTDIR, make install is not executed and the repository itself is
+# used, since it has a pkgIndex.tcl
+#
+# In a global installation (pkg install), make install runs normally and writes
+# to the folders defined by the Makefile
+#
+# @return list of packages. It is empty if make has installed it in the system
+#
+proc tclp::build_with_make {pkg_dir dest} {
+  variable system_install
+
+  set pkg_name [file tail $pkg_dir]
+
+  if {[auto_execok make] eq ""} {
+    return -code error "make not found, it is required to build $pkg_name"
+  }
+
+  set stage [file normalize $dest/.stage-$pkg_name]
+  set install_args install
+  if {!$system_install} {
+    lappend install_args DESTDIR=$stage
+  }
+
+  run_sh $pkg_dir make
+
+  # dry run, to know if the install target exists and respects DESTDIR
+  set can_install [expr {
+    ![catch {exec make -C $pkg_dir -n {*}$install_args 2>@1} plan]
+    && ($system_install || [string first $stage $plan] > -1)
+  }]
+
+  if {!$can_install} {
+    set expected [expr {$system_install ? "" : " with DESTDIR support"}]
+    if {![file exists $pkg_dir/pkgIndex.tcl]} {
+      return -code error "Makefile of $pkg_name should have an install target$expected,\
+        or the repository should have a pkgIndex.tcl"
+    }
+    debug "no install target$expected, using the repository folder"
+    return [list [dict create pkg_dir $pkg_dir pkg_name $pkg_name]]
+  }
+
+  file delete -force $stage
+  if {!$system_install} {
+    file mkdir $stage
+  }
+
+  debug "run make $install_args"
+  if {[catch {exec make -C $pkg_dir {*}$install_args >@stdout 2>@stderr} err]} {
+    file delete -force $stage
+    return -code error "make install failed for $pkg_name: $err"
+  }
+
+  if {$system_install} {
+    debug "\[ok\] pkg $pkg_name installed successfully by make install"
+    return {}
+  }
+
+  set dirs [find_pkg_dirs $stage]
+
+  if {[llength $dirs] == 0} {
+    file delete -force $stage
+    return -code error "make install of $pkg_name did not install a pkgIndex.tcl"
+  }
+
+  file delete -force $pkg_dir
+
+  set results {}
+  foreach dir $dirs {
+    set name [file tail $dir]
+    file delete -force $dest/$name
+    file rename $dir $dest/$name
+    lappend results [dict create pkg_dir $dest/$name pkg_name $name]
+  }
+
+  file delete -force $stage
   return $results
 }
 
@@ -500,79 +814,59 @@ proc tclp::run_pkg_cmds {pkg_name pkg_configs pkg_dir dest} {
 # @param dest destination folder build
 # @param force true to delete if exists or else skip build
 proc tclp::build_pkg_dep {pkg_configs dep dest} {
-  set results {}
   set dep_info [dict get $pkg_configs $dep]
   set build_info [get $dep_info build]
   set url [dict get $dep_info url]
   set cmds [get $build_info cmds]
-  set name [get $build_info name]
+  set name [getdef $dep_info name [get $build_info name]]
   set pkg_name [get_url_pkg_name $url]
   set libdir [get $build_info libdir]
   set tm_file [get $build_info tm file]
   set tm_dir [get $build_info tm dir]
-  set pkg_dir $dest/$pkg_name
 
-  if {[file exists $pkg_dir]} {
-    debug "pkg $pkg_name already exists"
-    return ""
+  foreach it [list $pkg_name $name] {
+    if {$it != "" && [file exists $dest/$it]} {
+      debug "pkg $it already exists"
+      return ""
+    }
   }
 
-  set result [download_pkg_from_git $url $dest]
+  # the Makefile is used only if there is no build commands
+  set result [download_pkg_from_git $url $dest [expr {[llength $cmds] == 0}]]
 
   if {$result == ""} {
     return ""
   }
 
   set pkg [dict get $result pkg]
-  set pkg_deps [dict get $result deps]
+  set results [dict get $result deps]
+
+  # already built by its own rule or Makefile
+  if {$pkg == ""} {
+    register_pkg $url $dest $results
+    return $results
+  }
+
   set pkg_name [dict get $pkg pkg_name]
   set pkg_dir [dict get $pkg pkg_dir]
 
-  foreach pkg_dep $pkg_deps {
-    lappend results $pkg_dep
+  discard_on_error $pkg_dir {
+    foreach cmd $cmds { run_sh $pkg_dir $cmd }
   }
 
-  foreach cmd $cmds {
-    debug "run $cmd"
-    set cmd [list sh -c "cd $pkg_dir && $cmd"]
-    set execution [catch {exec {*}$cmd} result options]
-    if {[dict get $options -errorcode] ne "NONE"} {
-      puts $result
-      return -code error "can't run cmd $cmd"
-    }
+  if {$name != ""} {
+    set pkg_name $name
   }
 
   if {$tm_file != ""} {
-    set tm_dest $dest/pkgs/$tm_dir
-    if {![file exists $tm_dest]} {
-      file mkdir $tm_dest
-    }
-
-    file rename $pkg_dir/$tm_file  $tm_dest
-    file delete -force $pkg_dir
-
-    lappend results [dict create \
-                 pkg_name $pkg_name \
-                 tm_dir $tm_dir \
-                 tm_file_path $tm_dest \
-                 tm_file_name [lindex [split $tm_file /] end]]
+    lappend results [install_built_tm $pkg_dir $tm_file $tm_dir $dest $pkg_name]
+  } elseif {$libdir != ""} {
+    lappend results [install_built_lib $pkg_dir $libdir $dest $pkg_name]
   } else {
-
-    if {$name != ""} {
-      set pkg_name $name
-    }
-
-    if {$libdir != ""} {
-      file rename  $pkg_dir/$libdir $dest/$pkg_name
-      file delete -force $pkg_dir
-      set pkg_dir $dest/$pkg_name
-    }
-
-    lappend results [dict create \
-                 pkg_dir $pkg_dir \
-                 pkg_name $pkg_name]
+    lappend results [dict create pkg_dir $pkg_dir pkg_name $pkg_name]
   }
 
+  register_pkg $url $dest $results
   return $results
 }
 
@@ -580,24 +874,266 @@ proc tclp::build_pkg_dep {pkg_configs dep dest} {
 # get dir name by url
 #
 proc tclp::get_url_pkg_name {url} {
-  set dirname [lindex [split $url /] end]
+  set dirname [file tail [repo_id [lindex [parse_spec $url] 0]]]
   lindex [split $dirname .] 0
 }
 
 #
-# run git clone dependency and run build if has tclp.yaml
+# split url#ref, where ref is a tag, branch or commit
 #
-proc tclp::download_pkg_from_git {url dest} {
+proc tclp::parse_spec {spec} {
+  set idx [string first # $spec]
+  if {$idx == -1} {
+    return [list $spec ""]
+  }
+  list [string range $spec 0 $idx-1] [string range $spec $idx+1 end]
+}
+
+#
+# the same repository can be referenced with or without .git
+#
+proc tclp::repo_id {url} {
+  regsub {\.git$} [string trimright $url /] {}
+}
+
+proc tclp::lock_key {id ref} {
+  expr {$ref eq "" ? $id : "$id#$ref"}
+}
+
+#
+# checkout the commit of tclp.lock or, if it is not there, the commit of ref
+# @return commit
+#
+proc tclp::checkout {id ref pkg_dir} {
+  variable lock
+
+  if {[string match -* $ref]} {
+    return -code error "invalid version '$ref' for $id"
+  }
+
+  set key [lock_key $id $ref]
+  set locked [get $lock $key]
+
+  if {$locked ne ""} {
+    set revs [list $locked]
+  } elseif {$ref ne ""} {
+    set revs [list refs/tags/$ref refs/remotes/origin/$ref $ref]
+  } else {
+    set revs HEAD
+  }
+
+  set commit ""
+  foreach rev $revs {
+    if {![catch {exec git -C $pkg_dir rev-parse --verify --quiet "$rev^{commit}"} commit]} {
+      break
+    }
+    set commit ""
+  }
+
+  if {$commit eq ""} {
+    if {$locked ne ""} {
+      return -code error "commit $locked of $key, defined in tclp.lock, does not exist\
+        in the repository. If this is expected, run: tclp update"
+    }
+    return -code error "version '$ref' not found in $id"
+  }
+
+  git -C $pkg_dir checkout -q --detach $commit
+
+  # the commit is a hash of the content, which is verified by git on download
+  set head [exec git -C $pkg_dir rev-parse HEAD]
+  if {$head ne $commit || ($locked ne "" && $head ne $locked)} {
+    return -code error "$key: expected commit $commit, found $head"
+  }
+
+  return $commit
+}
+
+#
+# remember an installed package and the folders and files that belong to it
+#
+proc tclp::register_pkg {spec dest pkgs} {
+  variable installed
+  variable resolved
+  variable system_install
+
+  if {$system_install} { return }
+
+  set id [repo_id [lindex [parse_spec $spec] 0]]
+  set paths {}
+  foreach pkg $pkgs {
+    if {$pkg == ""} { continue }
+    lappend paths [getdef $pkg tm_file_path [get $pkg pkg_dir]]
+  }
+
+  dict set installed $id [dict merge [dict get $resolved $id] [dict create paths $paths]]
+  save_installed $dest
+}
+
+proc tclp::save_installed {dest {roots ""}} {
+  variable installed
+  if {$roots eq ""} {
+    set roots [get [read_installed $dest] roots]
+  }
+  set fd [open $dest/.installed w]
+  puts $fd [dict create roots $roots packages $installed]
+  close $fd
+}
+
+proc tclp::read_installed {dest} {
+  if {![file exists $dest/.installed]} {
+    return {}
+  }
+  set fd [open $dest/.installed]
+  set data [read $fd]
+  close $fd
+  return [string trim $data]
+}
+
+proc tclp::read_lock {} {
+  variable lock_file_name
+  set data {}
+  if {![file exists $lock_file_name]} {
+    return $data
+  }
+  set fd [open $lock_file_name]
+  set lines [split [read $fd] \n]
+  close $fd
+  foreach line $lines {
+    set line [string trim $line]
+    if {$line eq "" || [string index $line 0] eq "#"} { continue }
+    # only full hashes: an abbreviated one does not identify the content
+    if {![regexp {^(\S+)\s+([0-9a-f]{40}|[0-9a-f]{64})$} $line -> key commit]} {
+      return -code error "invalid line in $lock_file_name: $line"
+    }
+    dict set data $key $commit
+  }
+  return $data
+}
+
+proc tclp::write_lock {} {
+  variable lock_file_name
+  variable installed
+
+  if {[dict size $installed] == 0 && ![file exists $lock_file_name]} { return }
+
+  set lines {}
+  dict for {id info} $installed {
+    lappend lines "[lock_key $id [dict get $info ref]] [dict get $info commit]"
+  }
+  set fd [open $lock_file_name w]
+  puts $fd "# generated by tclp, do not modify. Add this file to the git repository"
+  foreach line [lsort $lines] {
+    puts $fd $line
+  }
+  close $fd
+}
+
+#
+# versions asked by the project: repository id -> ref
+#
+proc tclp::root_refs {configs} {
+  set refs {}
+  set specs [list [get $configs build url]]
+  foreach dep [get $configs dependencies] {
+    if {[string match https://* $dep]} {
+      lappend specs $dep
+    } else {
+      lappend specs [get $configs $dep url]
+    }
+  }
+  foreach spec $specs {
+    if {$spec eq ""} { continue }
+    lassign [parse_spec $spec] url ref
+    dict set refs [repo_id $url] $ref
+  }
+  return $refs
+}
+
+#
+# why .tcl does not match tclp.yaml and tclp.lock. Empty if it matches
+#
+proc tclp::stale_reason {dest roots} {
+  variable lock
+  variable pins
+
+  if {![file exists $dest/.installed]} {
+    set files [concat \
+      [glob -nocomplain -tails -directory $dest *] \
+      [glob -nocomplain -tails -directory $dest/pkgs *]]
+    if {$files ni {{} pkgs}} {
+      return "packages installed by an older version of tclp"
+    }
+    return ""
+  }
+
+  set data [read_installed $dest]
+  set old_roots [get $data roots]
+
+  dict for {id info} [get $data packages] {
+    set ref [dict get $info ref]
+    set commit [dict get $info commit]
+
+    if {[getdef $lock [lock_key $id $ref] $commit] ne $commit} {
+      return "$id changed in tclp.lock"
+    }
+    if {[getdef $pins $id $ref] ne $ref
+        || ([dict exists $roots $id] && [dict exists $old_roots $id]
+            && [dict get $roots $id] ne [dict get $old_roots $id])} {
+      return "version of $id changed in tclp.yaml"
+    }
+    foreach path [dict get $info paths] {
+      if {![file exists $path]} {
+        return "$path not found"
+      }
+    }
+  }
+  return ""
+}
+
+#
+# run git clone dependency and run build if has tclp.yaml or, without it, a
+# Makefile
+# @param use_make false to ignore the Makefile
+#
+proc tclp::download_pkg_from_git {spec dest {use_make true}} {
 
   variable config_file_name
-  variable local_pgks_path
+  variable installed
+  variable resolved
+  variable pins
+
+  lassign [parse_spec $spec] url ref
+  set id [repo_id $url]
+
+  # the version defined by the project has priority
+  if {[dict exists $pins $id]} {
+    set pin [dict get $pins $id]
+    if {$ref ne "" && $ref ne $pin} {
+      debug "using $id#$pin defined by the project, instead of #$ref"
+    }
+    set ref $pin
+  }
 
     # url folder name
   set pkg_name [get_url_pkg_name $url]
   set pkg_dir $dest/$pkg_name
 
+  foreach known [list $resolved $installed] {
+    if {[dict exists $known $id]} {
+      set current [dict get $known $id ref]
+      if {$ref ne "" && $ref ne $current} {
+        debug "WARNING: $id#$ref was also requested, but '[expr {
+          $current eq "" ? "default branch" : $current}]' is installed.\
+          Define the version in the project to choose one"
+      }
+      debug "pkg $pkg_name already downloaded"
+      return {}
+    }
+  }
+
   if {[file exists $pkg_dir]} {
-    debug "pkg $pkg_name already downloaded"
+    debug "pkg $pkg_name already exists"
     return {}
   }
 
@@ -609,6 +1145,12 @@ proc tclp::download_pkg_from_git {url dest} {
     return -code error "can't be clone repo $url into $pkg_dir"
   }
 
+  discard_on_error $pkg_dir {
+    set commit [checkout $id $ref $pkg_dir]
+  }
+  dict set resolved $id [dict create ref $ref commit $commit]
+  debug "$id at commit $commit"
+
   set results {}
   set create_pkg true
 
@@ -618,7 +1160,7 @@ proc tclp::download_pkg_from_git {url dest} {
 
     # change folder name if package name != url folder name
         #puts "::> $pname, $pkg_name"
-    if {"$pname" != "$pkg_name"} {
+    if {$pname != "" && $pname != $pkg_name} {
       set pkg_name $pname
       set new_pkg_dir [file dirname $pkg_dir]
       set new_pkg_dir $new_pkg_dir/$pkg_name
@@ -626,19 +1168,29 @@ proc tclp::download_pkg_from_git {url dest} {
       if {[file exists $new_pkg_dir]} {
         debug "pkg $pkg_name already exists"
         file delete -force $pkg_dir
+        return {}
       }
 
       file rename $pkg_dir $new_pkg_dir
       set pkg_dir $new_pkg_dir
     }
 
-    if {[llength [get $pkg_configs build cmds]] > 0} {
+    if {[llength [get $pkg_configs build cmds]] > 0
+        || [get $pkg_configs build url] != ""} {
         # not create package, because the package info
         # is created on build_pkg
       set create_pkg false
     }
 
-    set results [build_pkg $pkg_configs $pkg_dir $dest]
+    discard_on_error $pkg_dir {
+      set results [build_pkg $pkg_configs $pkg_dir $dest]
+    }
+
+  } elseif {$use_make && [has_makefile $pkg_dir]} {
+    set create_pkg false
+    discard_on_error $pkg_dir {
+      set results [build_with_make $pkg_dir $dest]
+    }
   }
 
   if {$create_pkg} {
@@ -650,17 +1202,6 @@ proc tclp::download_pkg_from_git {url dest} {
   }
 
   dict create pkg $pkg deps $results
-}
-
-#
-# run download dependency file
-#
-proc tclp::file_download {url} {
-  debug "downloading file $url.."
-  set token [http::geturl $url]
-  set data [::http::data $token]
-  ::http::cleanup $token
-  return $data
 }
 
 #
@@ -740,10 +1281,11 @@ proc tclp::create_app {app_name} {
   file mkdir $app_name/tests
 
   create_file_with $app_name $app_name/main.tcl [dict get $::templates::app main]
+  file attributes $app_name/main.tcl -permissions +x
   create_file_with $app_name $app_name/tests/all.tcl [dict get $::templates::lib tests all]
   create_file_with $app_name $app_name/tests/main.test [dict get $::templates::app test]
 
-  create_file_with $app_name $app_name/$config_file_name [join [dict get $::templates::build_file] \n]
+  create_file_with $app_name $app_name/$config_file_name [join $::templates::build_file \n]
 }
 
 proc tclp::create_file_with {pkg_name file_name contents} {
@@ -759,7 +1301,9 @@ proc tclp::main {argc argv} {
 
   variable local_pgks_path
   variable config_file_name
+  variable lock_file_name
   variable configs
+  variable version
 
   set param ""
 
@@ -779,8 +1323,10 @@ proc tclp::main {argc argv} {
       init $argc $argv
     }
     install {
-      set configs [read_configs]
       build
+    }
+    update {
+      build true [lindex $argv 1]
     }
     clean {
       if {[file exists $local_pgks_path]} {
@@ -798,7 +1344,10 @@ proc tclp::main {argc argv} {
       test $argc $argv
     }
     upgrade {
-      upgrade
+      upgrade [lindex $argv 1]
+    }
+    version {
+      puts $version
     }
     pkg {
 
@@ -858,6 +1407,7 @@ proc tclp::main {argc argv} {
           set keys [split $k \.]
           if {[lsearch $keys forever] > -1} {
             set keys [lrange $keys 0 end-1]
+            set forever true
           }
           set label [join $keys " "]
         }
@@ -888,24 +1438,26 @@ proc tclp::main {argc argv} {
           if {$forever} {
             run [list {*}$cmd {*}$user_cmd_args]
           } else {
-            exec {*}[list {*}$cmd {*}$user_cmd_args | tee /dev/tty]
+            exit [exec_fg [list {*}$cmd {*}$user_cmd_args]]
           }
           return
         }
       }
 
       set labels [lmap it $cmds {dict get $it label}]
-      puts "::> The TCL Package Manager"
+      puts "::> The TCL Package Manager $version"
       puts ""
       puts " Usage:"
       puts "  init: Create $config_file_name in current folder"
       puts "  install: Install project dependencies"
+      puts "  update <name?>: Update dependencies and $lock_file_name"
       puts "  clean: Delete .tcl folder"
       puts "  run: Run project"
       puts "  test: Run project tests"
-      puts "  upgrade: Upgrade tclp"
+      puts "  upgrade <version?>: Upgrade tclp to the last published version"
+      puts "  version: Show tclp version"
       puts "  pkg list: List all packages"
-      puts "  pkg install <github url> <pkg name>: Install package from github"
+      puts "  pkg install <url> <name?>: Install package globally"
       puts "  new package <name>: Create package"
       puts "  new app <name>: Create app"
       if {[llength $labels] > 0} {
@@ -925,29 +1477,34 @@ namespace eval ::templates {
 
   set app {
 
-    main {source .tcl/deps.tcl
+    main {#!/usr/bin/env tclsh
 
-      proc sum {x y} {
-        expr {$x + $y}
-      }
+source deps.tcl
 
-      proc main {argc argv} {
-        puts "hello, tcl!"
-      }
+proc sum {x y} {
+  expr {$x + $y}
+}
 
-    main $argc $argv}
+proc main {argc argv} {
+  puts "hello, tcl!"
+}
+
+# do not run main when this file is loaded by the tests
+if {[file tail [info script]] eq [file tail $::argv0]} {
+  main $argc $argv
+}}
 
     test {package require tcltest
 
-      namespace import ::tcltest::*
+namespace import ::tcltest::*
 
-      source ../main.tcl
+source [file join [file dirname [info script]] .. main.tcl]
 
-      test test-sum {} -body {
-        sum 1 1
-      } -result 2
+test test-sum {} -body {
+  sum 1 1
+} -result 2
 
-    cleanupTests}
+cleanupTests}
 
   }
 
@@ -955,45 +1512,48 @@ namespace eval ::templates {
 
     pkg-index {package ifneeded __app_name__ 1.0 [list source [file join $dir lib.tcl]]}
 
-    lib {source .tcl/deps.tcl
+    lib {package provide __app_name__ 1.0
 
-      proc sum {x y} {
-        expr {$x + $y}
-    }}
+proc sum {x y} {
+  expr {$x + $y}
+}}
 
     tests {
       all {package require tcltest
 
-        namespace import ::tcltest::*
+namespace import ::tcltest::*
 
-        if {$argc != 0} {
-          if {[lindex $::argv 0] eq "configure"} {
-            foreach {action arg1 arg2} $::argv {
-              $action $arg1 arg2
-            }
-          } else {
-            foreach {action arg} $::argv {
-              if {[string match -* $action]} {
-                configure $action $arg
-              } else {
-                $action $arg
-              }
-            }
-          }
-        }
-      runAllTests}
+if {$argc != 0} {
+  if {[lindex $::argv 0] eq "configure"} {
+    foreach {action arg1 arg2} $::argv {
+      $action $arg1 $arg2
+    }
+  } else {
+    foreach {action arg} $::argv {
+      if {[string match -* $action]} {
+        configure $action $arg
+      } else {
+        $action $arg
+      }
+    }
+  }
+}
+
+# exit status 1 when some test fails
+exit [string is true -strict [runAllTests]]}
 
       lib {package require tcltest
 
-        namespace import ::tcltest::*
+namespace import ::tcltest::*
 
-        source ../lib.tcl
+source deps.tcl
+source [file join [file dirname [info script]] .. lib.tcl]
 
-        test test-sum {} -body {
-          sum 1 1
-        } -result 2
+test test-sum {} -body {
+  sum 1 1
+} -result 2
 
-      cleanupTests}
+cleanupTests}
 
     }
   }
@@ -1022,19 +1582,24 @@ namespace eval ::templates {
 
     {# TCL c lib install}
     {#http-tcl:}
+    {#  name: act_http}
     {#  url: https://github.com/anticrisis/tcl-http.git}
-    {#  cmds:}
-    {#    - ./act vcpkg setup}
-    {#    - ./act build manifest.txt}
-    {#    - mkdir -p build/tcl/modules/act && mkdir -p build/tcl/packages }
-    {#    - cp build/http-0.1.tm build/tcl/modules/act/}
-    {#    - cp build/act_http/pkgIndex.tcl build/tcl/packages }
-    {#  imports:}
-    {#    - ::tcl::tm::path add [file normalize ./.tcl/tcl-http/build/tcl/modules]}
-    {#    - lappend ::auto_path [file normalize ./.tcl/tcl-http/build/tcl/packages]}
+    {#  build:}
+    {#    tm:}
+    {#      file: build/http-0.1.tm}
+    {#      dir: act}
+    {#    cmds:}
+    {#      - ./act vcpkg setup}
+    {#      - ./act build manifest.txt}
 
     {# custom commands}
   {commands:}}
 }
 
-tclp::main $argc $argv
+# do not run when this file is loaded by the tests
+if {[info script] eq $::argv0} {
+  if {[catch {tclp::main $argc $argv} err]} {
+    tclp::debug "error: $err"
+    exit 1
+  }
+}
