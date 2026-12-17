@@ -100,20 +100,32 @@ proc require {name} {
   exec [info nameofexecutable] << "source deps.tcl; puts \[package require $name\]"
 }
 
-# run "tclp pkg install" with the global folders replaced by sandbox ones
+# run "tclp pkg install" in empty global folders
 proc tclp_global {args} {
+  sys_reset
+  tclp_pkg install {*}$args
+}
+
+# run "tclp pkg" with the global folders replaced by sandbox ones
+proc tclp_pkg {args} {
   write_file $::root/global.tcl "
     package require yaml
     set ::tcl_library $::root/sys/lib
     foreach it \[::tcl::tm::path list\] { ::tcl::tm::path remove \$it }
     ::tcl::tm::path add $::root/sys/tm
-    set argv \[list pkg install $args\]
+    set argv [list [list pkg {*}$args]]
     set argc \[llength \$argv\]
     set argv0 $::tclp_script
     source $::tclp_script"
-  sys_reset
-  catch {exec [info nameofexecutable] $::root/global.tcl << "y\n" 2>@1} ::output options
-  expr {[dict get $options -code] == 0 ? 0 : 1}
+  if {[catch {exec [info nameofexecutable] $::root/global.tcl << "y\n" 2>@1} ::output]} {
+    return 1
+  }
+  return 0
+}
+
+# files and folders in the global library
+proc sys_libs {} {
+  lsort [glob -nocomplain -tails -directory $::root/sys/lib *]
 }
 
 proc sys_reset {} {
