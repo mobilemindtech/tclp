@@ -1,0 +1,197 @@
+source [file join [file dirname [info script]] helper.tcl]
+
+set outside $::root/outside
+
+proc registry {} { read_file $::root/sys/lib/.tclp-installed }
+
+proc mk {name version {destdir {$(DESTDIR)}} {extra ""}} {
+  list {*}[versioned $name $version] Makefile "all:
+\ttrue
+install:
+\tmkdir -p $destdir$::outside/$name
+\tcp pkgIndex.tcl lib.tcl $destdir$::outside/$name
+$extra"
+}
+
+proc with_deps {name version args} {
+  list {*}[versioned $name $version] tclp.yaml \
+    "app:\n  name: $name\ndependencies:\n[join [lmap it $args {set _ "  - https://fake.test/$it"}] \n]"
+}
+
+proc tm {version} {
+  list tclp.yaml "app:\n  name: mod
+build:
+  tm:
+    file: mod-$version.tm
+    dir: ns
+  cmds:
+    - echo 'package provide ns::mod $version' > mod-$version.tm"
+}
+
+repo tcl-base [list {*}[versioned base 1.0] tclp.yaml "app:\n  name: base"]
+repo app1 [with_deps app1 1.0 tcl-base.git]
+repo app2 [with_deps app2 1.0 tcl-base.git]
+repo mod [tm 1.0]
+repo mk1 [mk mk1 1.0]
+repo mk-old [mk mk-old 1.0 {} "uninstall:\n\trm -rf $outside/mk-old"]
+repo mk-none [mk mk-none 1.0 {}]
+repo uses-mk [with_deps uses-mk 1.0 mk1.git]
+
+test list-empty {} -body {
+  sys_reset
+  list [tclp_pkg list] [string match "*no packages*" $::output]
+} -result {0 1}
+
+test list {} -body {
+  set commit [string range [exec git -C $::root/repos/app1.git rev-parse HEAD] 0 9]
+  tclp_global https://fake.test/app1.git
+  tclp_pkg list
+  lmap line [split $::output \n] { regsub -all {\s+} [string map [list $commit HASH] $line] " " }
+} -match glob -result {{NAME VERSION COMMIT TYPE URL} {app1 - HASH https://fake.test/app1} {base - * dependency https://fake.test/tcl-base}}
+
+test remove {unused dependencies are removed too} -body {
+  tclp_global https://fake.test/app1.git
+  list [tclp_pkg remove app1] [sys_libs] [tclp_pkg remove app1]
+} -result {0 other 1}
+
+test remove-shared {a dependency in use is kept} -body {
+  tclp_global https://fake.test/app1.git
+  tclp_pkg install https://fake.test/app2.git
+  set res [list [tclp_pkg remove tcl-base] [string match "*required by: app1, app2*" $::output]]
+  lappend res [tclp_pkg remove app1] [sys_libs] [tclp_pkg remove https://fake.test/app2.git] [sys_libs]
+} -result {1 1 0 {app2 base other} 0 other}
+
+test remove-explicit {a dependency asked by the user is kept} -body {
+  tclp_global https://fake.test/tcl-base.git
+  tclp_pkg install https://fake.test/app1.git
+  list [tclp_pkg remove app1] [sys_libs]
+} -result {0 {base other}}
+
+test remove-alias {} -body {
+  tclp_global https://fake.test/tcl-base.git custom
+  list [sys_libs] [tclp_pkg remove custom] [sys_libs]
+} -result {{custom other} 0 other}
+
+test remove-tm {other modules of the same folder are kept} -body {
+  tclp_global https://fake.test/mod.git
+  write_file $::root/sys/tm/ns/mine-1.0.tm ""
+  list [file exists $::root/sys/tm/ns/mod-1.0.tm] [tclp_pkg remove mod] \
+    [glob -tails -directory $::root/sys/tm/ns *]
+} -result {1 0 mine-1.0.tm}
+
+test remove-make {only the files and folders created by make install} -body {
+  write_file $outside/keep ""
+  tclp_global https://fake.test/mk1.git
+  set res [list [file exists $outside/mk1/lib.tcl] [tclp_pkg remove mk1] [glob -tails -directory $outside *]]
+  tclp_pkg install https://fake.test/mk1.git
+  write_file $outside/mk1/mine ""
+  lappend res [tclp_pkg remove mk1] [glob -tails -directory $outside/mk1 *]
+} -cleanup { file delete -force $outside } -result {1 0 keep 0 mine}
+
+test remove-make-dependency {} -body {
+  tclp_global https://fake.test/uses-mk.git
+  list [file exists $outside/mk1/lib.tcl] [tclp_pkg remove uses-mk] [file exists $outside] [sys_libs]
+} -result {1 0 0 other}
+
+test remove-make-uninstall {Makefile without DESTDIR} -body {
+  tclp_global https://fake.test/mk-old.git
+  list [file exists $outside/mk-old] [tclp_pkg remove mk-old] [file exists $outside/mk-old]
+} -cleanup { file delete -force $outside } -result {1 0 0}
+
+test remove-make-unknown {without DESTDIR and uninstall} -body {
+  tclp_global https://fake.test/mk-none.git
+  list [tclp_pkg remove mk-none] [string match "*Nothing was removed*" $::output] \
+    [file exists $outside/mk-none] [string match "*mk-none*" [registry]]
+} -cleanup { file delete -force $outside } -result {1 1 1 1}
+
+test update {} -setup {
+  repo up [versioned up 1.0]
+  repo fixed [versioned fixed 1.0] v1
+} -body {
+  tclp_global https://fake.test/up.git
+  tclp_pkg install https://fake.test/fixed.git#v1
+  set res [list [tclp_pkg update] [string match "*confirm*" $::output]]
+  repo up [versioned up 2.0]
+  repo fixed [versioned fixed 2.0]
+  lappend res [tclp_pkg update]
+  lappend res [string match "*2.0*" [read_file $::root/sys/lib/up/lib.tcl]]
+  lappend res [string match "*1.0*" [read_file $::root/sys/lib/fixed/lib.tcl]]
+  lappend res [tclp_pkg update up] [string match "*up to date*" $::output]
+} -result {0 0 0 1 1 0 1}
+
+test update-keeps-alias {} -setup { repo al [versioned al 1.0] } -body {
+  tclp_global https://fake.test/al.git other-name
+  repo al [versioned al 2.0]
+  list [tclp_pkg update other-name] [sys_libs]
+} -result {0 {other other-name}}
+
+test update-tm {the file of the old version is removed} -setup { repo mod2 [tm 1.0] } -body {
+  tclp_global https://fake.test/mod2.git
+  repo mod2 [tm 2.0]
+  list [tclp_pkg update mod] [glob -tails -directory $::root/sys/tm/ns *]
+} -result {0 mod-2.0.tm}
+
+test update-make {} -setup { repo mk2 [mk mk2 1.0] } -body {
+  tclp_global https://fake.test/mk2.git
+  repo mk2 [mk mk2 2.0]
+  list [tclp_pkg update] [string match "*2.0*" [read_file $outside/mk2/lib.tcl]] \
+    [tclp_pkg remove mk2] [file exists $outside]
+} -result {0 1 0 0}
+
+test update-fail {the installed version is kept} -setup { repo bad [versioned bad 1.0] } -body {
+  tclp_global https://fake.test/bad.git
+  set before [registry]
+  repo bad {tclp.yaml "app:\n  name: bad\nbuild:\n  libdir: x\n  cmds:\n    - exit 1"}
+  list [tclp_pkg update] [file exists $::root/sys/lib/bad/lib.tcl] [expr {[registry] eq $before}]
+} -result {1 1 1}
+
+test update-commit {a fixed commit is never updated} -setup { set c [repo fx [versioned fx 1.0]] } -body {
+  tclp_global https://fake.test/fx.git#$c
+  repo fx [versioned fx 2.0]
+  list [tclp_pkg update] [string match "*1.0*" [read_file $::root/sys/lib/fx/lib.tcl]]
+} -result {0 1}
+
+test update-dependency {the dependency is still a dependency} -setup {
+  repo dep [versioned dep 1.0]
+  repo usesdep [with_deps usesdep 1.0 dep.git]
+} -body {
+  tclp_global https://fake.test/usesdep.git
+  repo dep [versioned dep 2.0]
+  list [tclp_pkg update] [string match "*2.0*" [read_file $::root/sys/lib/dep/lib.tcl]] \
+    [tclp_pkg remove usesdep] [sys_libs]
+} -result {0 1 0 other}
+
+test install-shared {installing a package does not change a dependency in use} -setup {
+  repo sh [versioned sh 1.0]
+  repo s1 [with_deps s1 1.0 sh.git]
+} -body {
+  tclp_global https://fake.test/sh.git
+  repo sh [versioned sh 2.0]
+  list [tclp_pkg install https://fake.test/s1.git] \
+    [string match "*1.0*" [read_file $::root/sys/lib/sh/lib.tcl]]
+} -result {0 1}
+
+test install-foreign {a folder of Tcl or of other tool is never replaced without --force} -setup {
+  repo other [versioned other 1.0]
+} -body {
+  set res [list [tclp_global https://fake.test/other.git] \
+    [read_file $::root/sys/lib/other/pkgIndex.tcl] [file exists $::root/sys/lib/.tclp-installed]]
+  lappend res [tclp_pkg install https://fake.test/other.git --force] \
+    [file exists $::root/sys/lib/other/lib.tcl]
+} -result {1 {# keep
+} 0 0 1}
+
+test install-bad-name {the name can not leave the library folder} -setup {
+  repo evil [list {*}[pkg_files evil] tclp.yaml "app:\n  name: ../tm"]
+} -body {
+  list [tclp_global https://fake.test/evil.git] [tclp_global https://fake.test/tcl-base.git ../tm] \
+    [file exists $::root/sys/tm/other/mod-1.0.tm]
+} -result {1 1 1}
+
+test install-no-permission {} -constraints notRoot -body {
+  sys_reset
+  file attributes $::root/sys/lib -permissions 0555
+  list [tclp_pkg install https://fake.test/tcl-base.git] [string match "*insufficient permission*" $::output]
+} -cleanup { file attributes $::root/sys/lib -permissions 0755 } -result {1 1}
+
+finish

@@ -6,6 +6,7 @@
 
 - Installs pure Tcl packages, `.tm` modules and packages that need to be compiled
 - Installs transitive dependencies, with versions and a lock file
+- Lists, updates and removes global packages
 - Builds repositories that only have a `Makefile`, with no extra configuration
 - Build rules for third-party repositories, without forking them
 - Creates apps and packages, runs tests and custom commands, restarts the app when a file changes
@@ -25,6 +26,7 @@
   - [Build rule in the project](#build-rule-in-the-project)
   - [Proxy package](#proxy-package)
 - [Global packages](#global-packages)
+  - [List, update and remove](#list-update-and-remove)
 - [Running the app](#running-the-app)
 - [Custom commands](#custom-commands)
 - [Tests](#tests)
@@ -103,8 +105,10 @@ Packages are installed in `.tcl/`. The generated `deps.tcl` adds this folder to 
 | `tclp clean` | Delete `.tcl/` and `deps.tcl` |
 | `tclp run` | Run the app and restart it when a `.tcl` file changes |
 | `tclp test [-- args]` | Run the tests |
-| `tclp pkg install <url> [name]` | Install a package globally |
-| `tclp pkg list` | List the content of the global library folder |
+| `tclp pkg install <url> [name] [--force]` | Install a package globally |
+| `tclp pkg list` | List the global packages installed by `tclp` |
+| `tclp pkg update [name]` | Update all global packages, or only one |
+| `tclp pkg remove <name>` | Remove a global package |
 | `tclp upgrade [version]` | Install the last published version of `tclp`, or a specific one |
 | `tclp version` | Show the version of `tclp` |
 | `tclp <custom command> [-- args]` | Run a command defined in `tclp.yaml` |
@@ -387,6 +391,31 @@ The second parameter changes the folder name. It is ignored for packages that ha
 ```bash
 sudo tclp pkg install https://github.com/me/tcl-mylib.git mylib
 ```
+
+### List, update and remove
+
+```bash
+tclp pkg list
+sudo tclp pkg update           # all packages
+sudo tclp pkg update tcldb
+sudo tclp pkg remove tcldb     # name or url
+```
+
+```
+NAME     VERSION  COMMIT      TYPE        URL
+request  v1.0     f4419483e4              https://github.com/mobilemindtech/tcl-request
+tools    -        6a10e27383  dependency  https://github.com/mobilemindtech/tcl-tools
+```
+
+- **update** looks for a new commit in the installed version. Packages installed from the default branch or another branch are updated. To change a tag or commit, run `pkg install` with the new one
+- **remove** also removes the dependencies that are not used anymore, and refuses to remove a package required by another one
+- A dependency that is already installed is shared, and its version is not changed by `pkg install` of another package
+
+There is no `tclp.lock` in a global installation. What was installed is registered in `.tclp-installed`, in the `[info library]` folder, so each Tcl version has its own packages.
+
+For packages with a `Makefile`, the list of files comes from `make install` with `DESTDIR`. If the `Makefile` does not support it, `pkg remove` runs `make uninstall`. Without this target nothing is removed, and the files should be deleted manually.
+
+`tclp` does not replace a library folder or `.tm` file that it did not install, such as the ones of Tcl itself. Packages installed by other tools, or by a version of `tclp` without this registry, need `--force` once.
 
 > Build commands and Makefiles run with your permissions, root with `sudo`. Install only packages that you trust.
 
