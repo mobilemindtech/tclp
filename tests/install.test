@@ -1,0 +1,150 @@
+source [file join [file dirname [info script]] helper.tcl]
+
+repo tcl-common [list {*}[pkg_files common] tclp.yaml "app:\n  name: common"]
+foreach it {a b} {
+  repo $it [list {*}[pkg_files $it] tclp.yaml \
+    "app:\n  name: $it\ndependencies:\n  - https://fake.test/tcl-common.git"]
+}
+repo noname [list {*}[pkg_files noname] tclp.yaml "app:"]
+foreach it {m1 m2} {
+  repo $it [list tclp.yaml "app:\n  name: $it
+build:
+  tm:
+    file: out/$it-1.0.tm
+  cmds:
+    - mkdir out && echo 'package provide $it 1.0' > out/$it-1.0.tm"]
+}
+repo noisy [list tclp.yaml "app:\n  name: noisy
+build:
+  libdir: out
+  cmds:
+    - echo warning >&2
+    - mkdir out && cp pkgIndex.tcl lib.tcl out" {*}[pkg_files noisy]]
+repo broken [list tclp.yaml "app:\n  name: broken\nbuild:\n  libdir: out\n  cmds:\n    - exit 3"]
+repo raw {src.txt "package provide ns::raw 1.0"}
+repo proxy [list tclp.yaml "app:\n  name: rawlib
+build:
+  url: https://fake.test/raw.git
+  tm:
+    file: raw-1.0.tm
+    dir: ns
+  cmds:
+    - cp src.txt raw-1.0.tm"]
+
+test install-pure {folder is renamed to the package name} -body {
+  project [deps tcl-common]
+  list [tclp install] [require common] [file exists .tcl/tcl-common]
+} -result {0 1.0 0}
+
+test install-twice {package name different from repository name} -body {
+  project [deps tcl-common]
+  list [tclp install] [tclp install] [require common]
+} -result {0 0 1.0}
+
+test install-diamond {two packages with the same dependency} -body {
+  project [deps a b]
+  list [tclp install] [require a] [require b] [require common]
+} -result {0 1.0 1.0 1.0}
+
+test install-noname {repository name is used without app name} -body {
+  project [deps noname]
+  list [tclp install] [require noname]
+} -result {0 1.0}
+
+test install-tm-silent {silent build and tm without dir keeps other modules} -body {
+  project [deps m1 m2]
+  list [tclp install] [require m1] [require m2]
+} -result {0 1.0 1.0}
+
+test install-tm-twice {} -body {
+  project [deps m1 m2]
+  list [tclp install] [tclp install] [require m1] [require m2]
+} -result {0 0 1.0 1.0}
+
+test install-libdir {build that writes to stderr} -body {
+  project [deps noisy]
+  list [tclp install] [tclp install] [require noisy]
+} -result {0 0 1.0}
+
+test install-build-error {a failed build is not considered installed} -body {
+  project [deps broken]
+  list [tclp install] [string match "*can't run cmd 'exit 3'*" $::output] \
+    [tclp install]
+} -result {1 1 1}
+
+test install-proxy {} -body {
+  project [deps proxy]
+  list [tclp install] [require ns::raw]
+} -result {0 1.0}
+
+test install-project-rule {rule in the project, installed twice} -body {
+  project "app:\n  name: project
+dependencies:
+  - raw-rule
+raw-rule:
+  name: rawlib
+  url: https://fake.test/raw.git
+  build:
+    tm:
+      file: raw-1.0.tm
+      dir: ns
+    cmds:
+      - cp src.txt raw-1.0.tm"
+  list [tclp install] [tclp install] [require ns::raw]
+} -result {0 0 1.0}
+
+test install-own-build {the build of the project itself is not executed} -body {
+  project "app:\n  name: project\nbuild:\n  libdir: out\n  cmds:\n    - touch $::root/executed"
+  list [tclp install] [file exists $::root/executed] [file exists tclp.yaml]
+} -result {0 0 1}
+
+test requirements-missing {all the missing ones are reported} -body {
+  project "app:\n  name: project
+dependencies:
+  - https://fake.test/m1.git
+requirements:
+  packages:
+    - no-such-package
+  cmds:
+    - echo warning >&2
+    - exit 1"
+  list [tclp install] \
+    [string match "*package no-such-package, command exit 1*" $::output] [file exists .tcl/pkgs/m1-1.0.tm]
+} -result {1 1 0}
+
+test no-project {} -body {
+  file mkdir $::root/empty
+  cd $::root/empty
+  list [tclp install] [string match "*not a tclp project*" $::output] [glob -nocomplain *]
+} -result {1 1 {}}
+
+test unknown-rule {} -body {
+  project "app:\n  name: project\ndependencies:\n  - nothing"
+  tclp install
+} -result 1
+
+test clone-error {} -body {
+  project [deps does-not-exist]
+  list [tclp install] [string match "*clone error*" $::output]
+} -result {1 1}
+
+test global-tm {other global modules are preserved} -body {
+  list [tclp_global https://fake.test/m1.git] \
+    [file exists $::root/sys/tm/m1-1.0.tm] [file exists $::root/sys/tm/other/mod-1.0.tm]
+} -result {0 1 1}
+
+test global-deps {} -body {
+  list [tclp_global https://fake.test/a.git] \
+    [lsort [glob -tails -directory $::root/sys/lib *]]
+} -result {0 {a common other}}
+
+test global-name {} -body {
+  list [tclp_global https://fake.test/a.git custom] \
+    [lsort [glob -tails -directory $::root/sys/lib *]]
+} -result {0 {common custom other}}
+
+test global-libdir {} -body {
+  list [tclp_global https://fake.test/noisy.git] [file exists $::root/sys/lib/noisy/lib.tcl]
+} -result {0 1}
+
+finish

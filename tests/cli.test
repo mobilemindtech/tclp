@@ -1,0 +1,48 @@
+source [file join [file dirname [info script]] helper.tcl]
+
+proc fresh {type} {
+  cd $::root
+  file delete -force $::root/demo
+  set code [tclp new $type demo]
+  cd $::root/demo
+  return $code
+}
+
+test new-app {the created app runs and its tests pass} -body {
+  set code [fresh app]
+  lappend code [file exists tclp.yaml] [tclp test] [run_cmd ./main.tcl] $::output
+} -result {0 1 0 0 {hello, tcl!}}
+
+test new-package {the created package can be loaded and its tests pass} -body {
+  set code [fresh package]
+  lappend code [tclp test] \
+    [exec [info nameofexecutable] << "lappend auto_path $::root; puts \[package require demo\]"]
+} -result {0 0 1.0}
+
+test test-failure {exit status of a failed test} -body {
+  fresh app
+  write_file tests/main.test [string map {"-result 2" "-result 3"} [read_file tests/main.test]]
+  tclp test
+} -result 1
+
+test test-args {arguments after --} -body {
+  fresh app
+  list [tclp test -- match "none*"] [regexp {Skipped\s+1} $::output]
+} -result {0 1}
+
+test commands {arguments and exit status of custom commands} -body {
+  project "app:\n  name: project\ncommands:\n  my.echo: echo hi\n  my.fail: sh -c \"exit 3\""
+  list [tclp my echo -- a "b c"] [string match "*\nhi a b c" $::output] [tclp my fail]
+} -result {0 1 3}
+
+test forever {restarts when a file changes, even if the app has exited} -body {
+  project "app:\n  name: project\ncommands:\n  my.dev.forever: sh -c \"echo x >> $::root/starts\""
+  set pid [exec [info nameofexecutable] $::tclp_script my dev > /dev/null 2>@1 &]
+  after 2500
+  write_file new.tcl "# change"
+  after 3000
+  exec kill $pid
+  llength [read_file $::root/starts]
+} -result 2
+
+finish

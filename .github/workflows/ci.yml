@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_call: # used by the release workflow
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tcl ${{ matrix.tcl }} (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tcl: "8.6"
+            image: debian:12
+            setup: apt-get update && apt-get install -y --no-install-recommends tcl tcllib git ca-certificates make procps findutils
+          - tcl: "9.0"
+            image: fedora:43
+            setup: dnf install -y tcl tcllib git make procps-ng util-linux findutils
+    steps:
+      - name: Install dependencies
+        run: ${{ matrix.setup }}
+
+      - uses: actions/checkout@v4
+
+      - name: Check Tcl version
+        run: echo 'puts [info patchlevel]; exit [expr {[info tclversion] ne "${{ matrix.tcl }}"}]' | tclsh
+
+      - name: Run tests
+        run: tclsh tests/all.tcl

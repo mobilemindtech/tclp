@@ -1,0 +1,37 @@
+source [file join [file dirname [info script]] helper.tcl]
+source $::tclp_script
+
+test parse-spec {} -body {
+  list [tclp::parse_spec https://h/a.git] [tclp::parse_spec https://h/a.git#v1]
+} -result {{https://h/a.git {}} {https://h/a.git v1}}
+
+test repo-id {} -body {
+  lmap it {https://h/a https://h/a/ https://h/a.git https://h/a.git/} { tclp::repo_id $it }
+} -result {https://h/a https://h/a https://h/a https://h/a}
+
+test url-pkg-name {} -body {
+  lmap it {https://h/tcl-a.git https://h/tcl-a/ https://h/a.git#feature/x} {
+    tclp::get_url_pkg_name $it
+  }
+} -result {tcl-a tcl-a a}
+
+test getdef {} -body {
+  list [tclp::getdef {a {b 1}} a b 2] [tclp::getdef {a {b 1}} a c 2] [tclp::get {a 1} x]
+} -result {1 2 {}}
+
+test root-refs {} -body {
+  tclp::root_refs {dependencies {https://h/a.git#v1 rule https://h/b.git} rule {url https://h/c#x}}
+} -result {https://h/a v1 https://h/c x https://h/b {}}
+
+test find-pkg-dirs {stops at the first pkgIndex.tcl} -body {
+  write_file $::root/tree/usr/lib/a/pkgIndex.tcl ""
+  write_file $::root/tree/usr/lib/a/sub/pkgIndex.tcl ""
+  write_file $::root/tree/opt/b/pkgIndex.tcl ""
+  lmap it [tclp::find_pkg_dirs $::root/tree] { file tail $it }
+} -result {b a}
+
+test version-format {the release workflow and upgrade need X.Y.Z} -body {
+  regexp {^\d+\.\d+\.\d+$} $tclp::version
+} -result 1
+
+finish

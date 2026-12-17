@@ -1,0 +1,158 @@
+source [file join [file dirname [info script]] helper.tcl]
+
+# lib: v1.0 <- v2.0 (tag) <- 3.0 (default branch), and branch dev with 9.0
+set c1 [repo lib [versioned lib 1.0] v1.0]
+set c2 [repo lib [versioned lib 2.0] v2.0]
+set c3 [repo lib [versioned lib 3.0]]
+set libdir $::root/repos/lib.git
+set main [exec git -C $libdir rev-parse --abbrev-ref HEAD]
+exec git -C $libdir checkout -q -b dev
+repo lib [versioned lib 9.0]
+exec git -C $libdir checkout -q $main
+
+repo uses1 [list {*}[pkg_files uses1] tclp.yaml \
+  "app:\n  name: uses1\ndependencies:\n  - https://fake.test/lib.git#v1.0"]
+repo uses2 [list {*}[pkg_files uses2] tclp.yaml \
+  "app:\n  name: uses2\ndependencies:\n  - https://fake.test/lib.git#v2.0"]
+
+proc lock_lines {} {
+  lrange [split [string trim [read_file tclp.lock]] \n] 1 end
+}
+
+test version-tag {} -body {
+  project [deps lib#v1.0]
+  list [tclp install] [require lib] [expr {[lock_lines] eq [list "https://fake.test/lib#v1.0 $c1"]}]
+} -result {0 1.0 1}
+
+test version-branch {} -body {
+  project [deps lib#dev]
+  list [tclp install] [require lib]
+} -result {0 9.0}
+
+test version-commit {} -body {
+  project [deps lib#$c2]
+  list [tclp install] [require lib]
+} -result {0 2.0}
+
+test version-default {} -body {
+  project [deps lib]
+  list [tclp install] [require lib] [expr {[lock_lines] eq [list "https://fake.test/lib $c3"]}]
+} -result {0 3.0 1}
+
+test version-not-found {} -body {
+  project [deps lib#v7]
+  list [tclp install] [string match "*version 'v7' not found*" $::output] \
+    [file exists tclp.lock] [file exists .tcl/lib]
+} -result {1 1 0 0}
+
+test version-option {a version is never read as a git option} -body {
+  project [deps lib#--orphan]
+  list [tclp install] [string match "*invalid version*" $::output]
+} -result {1 1}
+
+test version-change {changing the version in tclp.yaml reinstalls} -body {
+  project [deps lib#v1.0]
+  set res [list [tclp install] [require lib]]
+  write_file tclp.yaml [deps lib#v2.0]
+  lappend res [tclp install] [require lib] [llength [lock_lines]]
+  write_file tclp.yaml [deps lib]
+  lappend res [tclp install] [require lib]
+} -result {0 1.0 0 2.0 1 0 3.0}
+
+test version-project-wins {the project chooses the version of a transitive dependency} -body {
+  project [deps uses1 lib#v2.0]
+  list [tclp install] [require lib]
+} -result {0 2.0}
+
+test version-conflict {first one is used, with a warning} -body {
+  project [deps uses1 uses2]
+  list [tclp install] [string match "*WARNING: https://fake.test/lib#v2.0*" $::output] [require lib]
+} -result {0 1 1.0}
+
+test version-pin-later {adding the version to the project solves the conflict} -body {
+  project [deps uses1 uses2]
+  tclp install
+  write_file tclp.yaml [deps uses1 uses2 lib#v2.0]
+  list [tclp install] [require lib]
+} -result {0 2.0}
+
+test lock-respected {a new commit is not installed without update} -setup {
+  repo moving [versioned moving 1.0]
+} -body {
+  project [deps moving]
+  set res [list [tclp install] [require moving]]
+  repo moving [versioned moving 2.0]
+  lappend res [tclp clean] [tclp install] [require moving]
+  lappend res [tclp update] [require moving]
+} -result {0 1.0 0 0 1.0 0 2.0}
+
+test lock-moved-tag {a tag moved to other commit does not change the installed code} -body {
+  repo tagged [versioned tagged 1.0] v1
+  project [deps tagged#v1]
+  tclp install
+  repo tagged [versioned tagged 6.6]
+  exec git -C $::root/repos/tagged.git tag -f v1
+  tclp clean
+  list [tclp install] [require tagged]
+} -result {0 1.0}
+
+test lock-changed {lock file received from other person} -body {
+  project [deps lib]
+  tclp install
+  write_file tclp.lock "https://fake.test/lib $c1"
+  list [tclp install] [require lib]
+} -result {0 1.0}
+
+test lock-missing-commit {the commit does not exist, previous packages are kept} -body {
+  project [deps lib]
+  tclp install
+  write_file tclp.lock "https://fake.test/lib [string repeat a 40]"
+  list [tclp install] [string match "*does not exist*tclp update*" $::output] [require lib]
+} -result {1 1 3.0}
+
+test lock-abbreviated {only full hashes are accepted} -body {
+  project [deps lib]
+  write_file tclp.lock "https://fake.test/lib [string range $c1 0 9]"
+  list [tclp install] [string match "*invalid line in tclp.lock*" $::output]
+} -result {1 1}
+
+test update-one {} -setup {
+  repo one [versioned one 1.0]
+  repo two [versioned two 1.0]
+} -body {
+  project [deps one two]
+  tclp install
+  repo one [versioned one 2.0]
+  repo two [versioned two 2.0]
+  list [tclp update one] [require one] [require two] [tclp update none]
+} -result {0 2.0 1.0 1}
+
+test update-fail {current packages are restored} -setup {
+  repo fragile [versioned fragile 1.0]
+} -body {
+  project [deps fragile]
+  tclp install
+  set lock [read_file tclp.lock]
+  repo fragile {tclp.yaml "app:\n  name: fragile\nbuild:\n  libdir: x\n  cmds:\n    - exit 1"}
+  list [tclp update] [require fragile] [expr {[read_file tclp.lock] eq $lock}]
+} -result {1 1.0 1}
+
+test reinstall-deleted {a deleted package is installed again, even a transitive one} -body {
+  project [deps uses1]
+  tclp install
+  file delete -force .tcl/lib
+  list [tclp install] [require lib]
+} -result {0 1.0}
+
+test reinstall-legacy {packages installed by a version without .installed} -body {
+  project [deps lib#v1.0]
+  write_file .tcl/lib/pkgIndex.tcl "# old"
+  list [tclp install] [require lib]
+} -result {0 1.0}
+
+test global-version {} -body {
+  list [tclp_global https://fake.test/lib.git#v2.0] \
+    [string match "*2.0*" [read_file $::root/sys/lib/lib/lib.tcl]]
+} -result {0 1}
+
+finish
